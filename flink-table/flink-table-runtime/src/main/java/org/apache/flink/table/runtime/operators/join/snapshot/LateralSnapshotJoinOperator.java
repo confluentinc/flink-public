@@ -27,8 +27,11 @@ import org.apache.flink.api.common.state.MapState;
 import org.apache.flink.api.common.state.MapStateDescriptor;
 import org.apache.flink.api.common.state.ValueState;
 import org.apache.flink.api.common.state.ValueStateDescriptor;
+import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.api.common.typeinfo.Types;
 import org.apache.flink.api.common.typeutils.base.EnumSerializer;
+import org.apache.flink.api.java.tuple.Tuple2;
+import org.apache.flink.api.java.tuple.Tuple4;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.metrics.Counter;
 import org.apache.flink.metrics.Gauge;
@@ -39,6 +42,8 @@ import org.apache.flink.runtime.state.StateSnapshotContext;
 import org.apache.flink.runtime.state.VoidNamespace;
 import org.apache.flink.runtime.state.VoidNamespaceSerializer;
 import org.apache.flink.streaming.api.operators.AbstractStreamOperator;
+import org.apache.flink.streaming.api.operators.InputChannelProgress;
+import org.apache.flink.streaming.api.operators.InputChannelProgressAware;
 import org.apache.flink.streaming.api.operators.InternalTimer;
 import org.apache.flink.streaming.api.operators.InternalTimerService;
 import org.apache.flink.streaming.api.operators.TimestampedCollector;
@@ -65,9 +70,14 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Predicate;
 
 /**
  * Stream operator implementing the {@code LATERAL SNAPSHOT} processing-time temporal table join.
@@ -90,7 +100,10 @@ import java.util.concurrent.ScheduledFuture;
  *       build-side row-time attribute ({@code buildRowtimeIndex}) and applied in row-time order;
  *       changes sharing a row-time are applied in arrival order, which mirrors the upstream emit
  *       order (a retraction follows its accumulation). Accumulations whose join key can never match
- *       are not stored.
+ *       are not stored. With channel gating ({@code channelGatingEnabled}) and channel progress
+ *       provided by the runtime, changes are instead buffered per build input channel and applied
+ *       once their own channel has stepped (see {@link #applyDueGroups}). A watermark advance of
+ *       another channel then no longer splits an update.
  *   <li>Probe-side (input1 / left) records are handled differently per phase. During LOAD each is
  *       buffered in {@code probeBuffer} under a synthetic, increasing timestamp with one event-time
  *       timer registered per record. At the flip these timers fire (one record each, interruptibly)
@@ -128,7 +141,8 @@ import java.util.concurrent.ScheduledFuture;
 @Internal
 public class LateralSnapshotJoinOperator extends AbstractStreamOperator<RowData>
         implements TwoInputStreamOperator<RowData, RowData, RowData>,
-                Triggerable<RowData, VoidNamespace> {
+                Triggerable<RowData, VoidNamespace>,
+                InputChannelProgressAware {
 
     // -------------------------- static final definitions --------------------------
 
@@ -147,6 +161,13 @@ public class LateralSnapshotJoinOperator extends AbstractStreamOperator<RowData>
     @VisibleForTesting static final String PROBE_BUFFER_STATE_NAME = "probe-buffer";
     private static final String PROBE_BUFFER_SEQ_STATE_NAME = "probe-buffer-seq";
     private static final String TTL_EXPIRY_STATE_NAME = "ttl-expiry";
+    @VisibleForTesting static final String BUILD_CHANGE_GROUPS_STATE_NAME = "build-change-groups";
+
+    @VisibleForTesting
+    static final String BUILD_CHANGE_GROUP_BUFFER_STATE_NAME = "build-change-group-buffer";
+
+    /** Channel of a change group holding build changes read from recovered channel state. */
+    @VisibleForTesting static final int RECOVERED_CHANNEL = -1;
 
     /**
      * Single timer service for two kinds of per-key timers, distinguished by timer type (not by
@@ -243,7 +264,26 @@ public class LateralSnapshotJoinOperator extends AbstractStreamOperator<RowData>
 
     private final long maxStateTtlMs;
 
+    /**
+     * Whether build changes are gated per build input channel instead of by the combined build
+     * watermark. Only effective if the runtime provides the build input's channel progress;
+     * otherwise the operator falls back to the combined watermark.
+     */
+    private final boolean channelGatingEnabled;
+
     // -------------------------- transient runtime fields --------------------------
+
+    /** Per-channel progress of the build input, provided by the runtime before open(). */
+    @Nullable private transient InputChannelProgress buildChannelProgress;
+
+    /** Whether build changes are gated per channel in this run, see {@link #applyDueGroups}. */
+    private transient boolean channelGating;
+
+    /**
+     * Random id of this run. Change groups tagged with another run id were restored from a
+     * checkpoint; their channel and step tags are meaningless in this run.
+     */
+    private transient long runId;
 
     private transient JoinConditionWithNullFilters joinCondition;
     private transient GenericRowData nullPaddedBuild;
@@ -312,6 +352,18 @@ public class LateralSnapshotJoinOperator extends AbstractStreamOperator<RowData>
     /** Most recently registered TTL timer deadline; used to advance TTL timer. */
     private transient ValueState<Long> ttlExpiryState;
 
+    /**
+     * Channel gating only: tags of the key's buffered change groups as (run id, channel, channel
+     * steps when the group was created, group id). A group holds the changes that arrived from one
+     * channel within one step interval of that channel. Registered only if channel gating is
+     * enabled.
+     */
+    @Nullable
+    private transient ValueState<List<Tuple4<Long, Integer, Long, Integer>>> groupTagsState;
+
+    /** Channel gating only: buffered changes keyed by (group id, row-time). */
+    @Nullable private transient MapState<Tuple2<Integer, Long>, List<RowData>> groupBufferState;
+
     // -------------------------- operator state --------------------------
 
     private transient ListState<Phase> operatorPhaseState;
@@ -346,6 +398,31 @@ public class LateralSnapshotJoinOperator extends AbstractStreamOperator<RowData>
             long loadCompletedTime,
             @Nullable Long loadCompletedIdleTimeoutMs,
             @Nullable Long stateTtlMs) {
+        this(
+                isLeftOuterJoin,
+                leftType,
+                rightType,
+                buildRowtimeIndex,
+                generatedJoinCondition,
+                filterNullKeys,
+                loadCompletedTime,
+                loadCompletedIdleTimeoutMs,
+                stateTtlMs,
+                false);
+    }
+
+    public LateralSnapshotJoinOperator(
+            boolean isLeftOuterJoin,
+            InternalTypeInfo<RowData> leftType,
+            InternalTypeInfo<RowData> rightType,
+            int buildRowtimeIndex,
+            GeneratedJoinCondition generatedJoinCondition,
+            boolean[] filterNullKeys,
+            long loadCompletedTime,
+            @Nullable Long loadCompletedIdleTimeoutMs,
+            @Nullable Long stateTtlMs,
+            boolean channelGatingEnabled) {
+        this.channelGatingEnabled = channelGatingEnabled;
         this.isLeftOuterJoin = isLeftOuterJoin;
         this.leftType = Preconditions.checkNotNull(leftType);
         this.rightType = Preconditions.checkNotNull(rightType);
@@ -375,6 +452,13 @@ public class LateralSnapshotJoinOperator extends AbstractStreamOperator<RowData>
     }
 
     // -------------------------- lifecycle --------------------------
+
+    @Override
+    public void setInputChannelProgress(int inputId, InputChannelProgress progress) {
+        if (inputId == 2) {
+            buildChannelProgress = progress;
+        }
+    }
 
     @Override
     public boolean useInterruptibleTimers(ReadableConfig config) {
@@ -455,6 +539,26 @@ public class LateralSnapshotJoinOperator extends AbstractStreamOperator<RowData>
         ttlExpiryState =
                 getRuntimeContext()
                         .getState(new ValueStateDescriptor<>(TTL_EXPIRY_STATE_NAME, Types.LONG));
+        if (channelGatingEnabled) {
+            TypeInformation<Tuple4<Long, Integer, Long, Integer>> tagType =
+                    Types.TUPLE(Types.LONG, Types.INT, Types.LONG, Types.INT);
+            groupTagsState =
+                    getRuntimeContext()
+                            .getState(
+                                    new ValueStateDescriptor<>(
+                                            BUILD_CHANGE_GROUPS_STATE_NAME, Types.LIST(tagType)));
+            TypeInformation<Tuple2<Integer, Long>> groupKeyType =
+                    Types.TUPLE(Types.INT, Types.LONG);
+            groupBufferState =
+                    getRuntimeContext()
+                            .getMapState(
+                                    new MapStateDescriptor<>(
+                                            BUILD_CHANGE_GROUP_BUFFER_STATE_NAME,
+                                            groupKeyType,
+                                            Types.LIST(rightType)));
+        }
+        channelGating = channelGatingEnabled && buildChannelProgress != null;
+        runId = ThreadLocalRandom.current().nextLong();
 
         // Setup timerservice. Both timer kinds use VoidNamespace; they are told apart by timer type
         // (event-time -> flip drain, processing-time -> TTL eviction), not by namespace.
@@ -517,6 +621,17 @@ public class LateralSnapshotJoinOperator extends AbstractStreamOperator<RowData>
                 minStateTtlMs,
                 maxStateTtlMs,
                 buildRowtimeIndex);
+        if (channelGatingEnabled) {
+            if (channelGating) {
+                LOG.info(
+                        "Build changes are applied per build input channel ({} channels).",
+                        buildChannelProgress.getNumberOfChannels());
+            } else {
+                LOG.info(
+                        "Build changes are applied per build watermark: channel gating is enabled "
+                                + "but the build input provides no channel progress.");
+            }
+        }
 
         if (filterNullKeys.length == 0 && minStateTtlMs > 0) {
             // No equi-key: all build-side rows share a single (empty) key, so state_ttl can only
@@ -586,6 +701,12 @@ public class LateralSnapshotJoinOperator extends AbstractStreamOperator<RowData>
         if (RowDataUtil.isAccumulateMsg(build) && joinCondition.currentKeyCannotMatch()) {
             // A build row that can never match is not stored. Its retraction is still applied, to
             // remove the row if an earlier version stored it.
+            return;
+        }
+        if (channelGating) {
+            applyDueGroups();
+            bufferInGroup(build);
+            refreshStateTtl();
             return;
         }
         // Apply any buffered build-side changes if the build-side watermark has advanced.
@@ -868,6 +989,14 @@ public class LateralSnapshotJoinOperator extends AbstractStreamOperator<RowData>
      * @return whether changes remain buffered; they arrived at the current build-side watermark.
      */
     private boolean applyDueBufferedChanges() throws Exception {
+        if (channelGating) {
+            applyDueGroups();
+            return false;
+        }
+        if (groupTagsState != null && groupTagsState.value() != null) {
+            // Groups restored from a run with channel gating, now without channel progress.
+            applyGroups(groupTagsState.value(), tag -> true);
+        }
         Long bufferedAt = bufferedAtWmState.value();
         if (bufferedAt == null) {
             // Nothing buffered for this key.
@@ -933,6 +1062,134 @@ public class LateralSnapshotJoinOperator extends AbstractStreamOperator<RowData>
         }
     }
 
+    // -------------------------- channel gating --------------------------
+
+    /**
+     * Buffers a build change in the group of its channel and the channel's current step interval.
+     * Changes read from recovered channel state go to a group of {@link #RECOVERED_CHANNEL}.
+     */
+    private void bufferInGroup(RowData build) throws Exception {
+        final int channel;
+        final long steps;
+        if (buildChannelProgress.isCurrentRecordRecovered()) {
+            channel = RECOVERED_CHANNEL;
+            steps = 0L;
+        } else {
+            channel = buildChannelProgress.getCurrentChannel();
+            steps = buildChannelProgress.getSteps(channel);
+        }
+        List<Tuple4<Long, Integer, Long, Integer>> tags = groupTagsState.value();
+        if (tags == null) {
+            tags = new ArrayList<>();
+        }
+        Integer groupId = null;
+        int nextGroupId = 0;
+        for (Tuple4<Long, Integer, Long, Integer> tag : tags) {
+            if (tag.f0 == runId && tag.f1 == channel && tag.f2 == steps) {
+                groupId = tag.f3;
+            }
+            nextGroupId = Math.max(nextGroupId, tag.f3 + 1);
+        }
+        if (groupId == null) {
+            groupId = nextGroupId;
+            tags.add(Tuple4.of(runId, channel, steps, groupId));
+            groupTagsState.update(tags);
+        }
+        Tuple2<Integer, Long> groupKey = Tuple2.of(groupId, build.getLong(buildRowtimeIndex));
+        List<RowData> atRowtime = groupBufferState.get(groupKey);
+        if (atRowtime == null) {
+            atRowtime = new ArrayList<>();
+        }
+        atRowtime.add(build);
+        groupBufferState.put(groupKey, atRowtime);
+    }
+
+    /**
+     * Applies the current key's due change groups.
+     *
+     * <p>A group of a channel is due once the channel has stepped (watermark increase, status
+     * change, or end of partition) after the group was created. Records and steps of a channel are
+     * delivered in order, and the two halves of an update are emitted in one call, so the second
+     * half has arrived by then.
+     *
+     * <p>Groups from before the restored checkpoint (another run id, or read from recovered channel
+     * state) are due once all build channels have consumed their recovered state: a checkpoint
+     * never splits the halves of an update, so they are complete by then. Until then nothing is
+     * applied, so that later changes are never applied before earlier ones.
+     */
+    private void applyDueGroups() throws Exception {
+        final boolean hasLegacyBuffer = bufferedAtWmState.value() != null;
+        final List<Tuple4<Long, Integer, Long, Integer>> tags = groupTagsState.value();
+        if (tags == null && !hasLegacyBuffer) {
+            return;
+        }
+        if (!buildChannelProgress.isRecoveryFinished()) {
+            return;
+        }
+        if (hasLegacyBuffer) {
+            // Buffered by a run without channel gating, i.e. before the restored checkpoint.
+            applyAllBufferedChanges();
+        }
+        if (tags != null) {
+            applyGroups(
+                    tags,
+                    tag ->
+                            isPreCheckpointGroup(tag)
+                                    || buildChannelProgress.getSteps(tag.f1) > tag.f2);
+        }
+    }
+
+    private boolean isPreCheckpointGroup(Tuple4<Long, Integer, Long, Integer> tag) {
+        return tag.f0 != runId || tag.f1 == RECOVERED_CHANNEL;
+    }
+
+    /**
+     * Applies the groups whose tags match {@code isDue}. Changes of groups from before the restored
+     * checkpoint are applied first; within each class, changes are applied in row-time order and
+     * changes sharing a row-time in group creation order, i.e. arrival order.
+     */
+    private void applyGroups(
+            List<Tuple4<Long, Integer, Long, Integer>> tags,
+            Predicate<Tuple4<Long, Integer, Long, Integer>> isDue)
+            throws Exception {
+        Set<Integer> due = new HashSet<>();
+        Set<Integer> preCheckpoint = new HashSet<>();
+        List<Tuple4<Long, Integer, Long, Integer>> remaining = new ArrayList<>();
+        for (Tuple4<Long, Integer, Long, Integer> tag : tags) {
+            if (isDue.test(tag)) {
+                due.add(tag.f3);
+                if (isPreCheckpointGroup(tag)) {
+                    preCheckpoint.add(tag.f3);
+                }
+            } else {
+                remaining.add(tag);
+            }
+        }
+        if (due.isEmpty()) {
+            return;
+        }
+        List<Map.Entry<Tuple2<Integer, Long>, List<RowData>>> entries = new ArrayList<>();
+        for (Map.Entry<Tuple2<Integer, Long>, List<RowData>> entry : groupBufferState.entries()) {
+            if (due.contains(entry.getKey().f0)) {
+                entries.add(Map.entry(entry.getKey(), entry.getValue()));
+            }
+        }
+        entries.sort(
+                Comparator.<Map.Entry<Tuple2<Integer, Long>, List<RowData>>>comparingInt(
+                                e -> preCheckpoint.contains(e.getKey().f0) ? 0 : 1)
+                        .thenComparingLong(e -> e.getKey().f1)
+                        .thenComparingInt(e -> e.getKey().f0));
+        for (Map.Entry<Tuple2<Integer, Long>, List<RowData>> entry : entries) {
+            applyBuildChanges(entry.getValue());
+            groupBufferState.remove(entry.getKey());
+        }
+        if (remaining.isEmpty()) {
+            groupTagsState.clear();
+        } else {
+            groupTagsState.update(remaining);
+        }
+    }
+
     /** Clears the per-key build-side change buffer and its watermark tag. */
     private void clearBuildChangeBuffer() {
         buildChangeBuffer.clear();
@@ -947,6 +1204,10 @@ public class LateralSnapshotJoinOperator extends AbstractStreamOperator<RowData>
     private void clearAllPerKeyState() {
         buildTableState.clear();
         clearBuildChangeBuffer();
+        if (groupTagsState != null) {
+            groupTagsState.clear();
+            groupBufferState.clear();
+        }
         clearProbeBuffer();
         ttlExpiryState.clear();
     }
@@ -1024,6 +1285,23 @@ public class LateralSnapshotJoinOperator extends AbstractStreamOperator<RowData>
     @VisibleForTesting
     ValueState<Long> getBufferedAtWmState() {
         return bufferedAtWmState;
+    }
+
+    @VisibleForTesting
+    boolean isChannelGating() {
+        return channelGating;
+    }
+
+    @Nullable
+    @VisibleForTesting
+    ValueState<List<Tuple4<Long, Integer, Long, Integer>>> getGroupTagsState() {
+        return groupTagsState;
+    }
+
+    @Nullable
+    @VisibleForTesting
+    MapState<Tuple2<Integer, Long>, List<RowData>> getGroupBufferState() {
+        return groupBufferState;
     }
 
     @VisibleForTesting
