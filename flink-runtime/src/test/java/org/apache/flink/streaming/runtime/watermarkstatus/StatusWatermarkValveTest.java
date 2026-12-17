@@ -568,6 +568,66 @@ class StatusWatermarkValveTest {
         assertThat(valveOutput.popLastSeenOutput()).isNull();
     }
 
+    @Test
+    void testChannelStepsOnWatermarkIncreaseAndStatusChange() throws Exception {
+        StatusWatermarkOutput valveOutput = new StatusWatermarkOutput();
+        StatusWatermarkValve valve = new StatusWatermarkValve(2);
+        InputChannelProgressTracker progress = valve.getChannelProgress();
+        assertThat(progress.getNumberOfChannels()).isEqualTo(2);
+
+        valve.inputWatermark(new Watermark(10), 0, valveOutput);
+        assertThat(progress.getSteps(0)).isOne();
+        assertThat(progress.getSteps(1)).isZero();
+
+        // a channel steps even if the combined watermark does not advance
+        valve.inputWatermark(new Watermark(20), 0, valveOutput);
+        assertThat(progress.getSteps(0)).isEqualTo(2);
+
+        // a watermark that does not increase the channel's watermark is no step
+        valve.inputWatermark(new Watermark(20), 0, valveOutput);
+        valve.inputWatermark(new Watermark(15), 0, valveOutput);
+        assertThat(progress.getSteps(0)).isEqualTo(2);
+
+        // active -> idle and idle -> active are steps, repeated statuses are not
+        valve.inputWatermarkStatus(WatermarkStatus.IDLE, 1, valveOutput);
+        valve.inputWatermarkStatus(WatermarkStatus.IDLE, 1, valveOutput);
+        assertThat(progress.getSteps(1)).isOne();
+
+        // watermarks of an idle channel are ignored
+        valve.inputWatermark(new Watermark(30), 1, valveOutput);
+        assertThat(progress.getSteps(1)).isOne();
+
+        valve.inputWatermarkStatus(WatermarkStatus.ACTIVE, 1, valveOutput);
+        valve.inputWatermarkStatus(WatermarkStatus.ACTIVE, 1, valveOutput);
+        assertThat(progress.getSteps(1)).isEqualTo(2);
+        assertThat(progress.getSteps(0)).isEqualTo(2);
+    }
+
+    @Test
+    void testChannelProgressRecoveryStatus() {
+        InputChannelProgressTracker progress = new StatusWatermarkValve(2).getChannelProgress();
+        // without a recovery check, nothing is recovered
+        progress.setCurrentChannel(1);
+        assertThat(progress.getCurrentChannel()).isOne();
+        assertThat(progress.isCurrentRecordRecovered()).isFalse();
+        assertThat(progress.isRecoveryFinished()).isTrue();
+
+        progress = new StatusWatermarkValve(2).getChannelProgress();
+        boolean[] recovering = {true, false};
+        progress.setChannelRecoveredCheck(c -> !recovering[c]);
+
+        progress.setCurrentChannel(0);
+        assertThat(progress.isCurrentRecordRecovered()).isTrue();
+        progress.setCurrentChannel(1);
+        assertThat(progress.isCurrentRecordRecovered()).isFalse();
+        assertThat(progress.isRecoveryFinished()).isFalse();
+
+        recovering[0] = false;
+        progress.setCurrentChannel(0);
+        assertThat(progress.isCurrentRecordRecovered()).isFalse();
+        assertThat(progress.isRecoveryFinished()).isTrue();
+    }
+
     private static class StatusWatermarkOutput implements PushingAsyncDataInput.DataOutput {
 
         private BlockingQueue<StreamElement> allOutputs = new LinkedBlockingQueue<>();

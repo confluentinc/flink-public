@@ -55,6 +55,8 @@ import org.apache.flink.streaming.api.functions.co.CoMapFunction;
 import org.apache.flink.streaming.api.functions.co.RichCoMapFunction;
 import org.apache.flink.streaming.api.graph.StreamConfig;
 import org.apache.flink.streaming.api.operators.AbstractStreamOperator;
+import org.apache.flink.streaming.api.operators.InputChannelProgress;
+import org.apache.flink.streaming.api.operators.InputChannelProgressAware;
 import org.apache.flink.streaming.api.operators.InputSelectable;
 import org.apache.flink.streaming.api.operators.InputSelection;
 import org.apache.flink.streaming.api.operators.SimpleOperatorFactory;
@@ -771,6 +773,76 @@ class TwoInputStreamTaskTest {
 
         testHarness.endInput();
         testHarness.waitForTaskCompletion();
+    }
+
+    /** The operator sees the channel of each record and the steps of every channel per input. */
+    @Test
+    void testInputChannelProgress() throws Exception {
+        try (StreamTaskMailboxTestHarness<String> testHarness =
+                new StreamTaskMailboxTestHarnessBuilder<>(
+                                TwoInputStreamTask::new, BasicTypeInfo.STRING_TYPE_INFO)
+                        .addInput(BasicTypeInfo.STRING_TYPE_INFO, 2)
+                        .addInput(BasicTypeInfo.STRING_TYPE_INFO, 2)
+                        .setupOutputForSingletonOperatorChain(new ChannelProgressOperator())
+                        .build()) {
+
+            testHarness.processElement(new StreamRecord<>("a"), 1, 0);
+            testHarness.processElement(new Watermark(5), 1, 0);
+            testHarness.processElement(new StreamRecord<>("b"), 1, 1);
+            // a watermark that does not increase the channel's watermark is no step
+            testHarness.processElement(new Watermark(5), 1, 0);
+            testHarness.processElement(WatermarkStatus.IDLE, 1, 1);
+            testHarness.processElement(new StreamRecord<>("c"), 1, 0);
+            testHarness.processElement(WatermarkStatus.ACTIVE, 1, 1);
+            testHarness.processElement(new StreamRecord<>("d"), 1, 1);
+            // the inputs are tracked separately
+            testHarness.processElement(new StreamRecord<>("x"), 0, 1);
+            testHarness.processAll();
+
+            assertThat(testHarness.getOutput())
+                    .filteredOn(e -> e instanceof StreamRecord)
+                    .map(e -> (Object) ((StreamRecord<?>) e).getValue())
+                    .containsExactly(
+                            "2:a@0[0,0]", "2:b@1[1,0]", "2:c@0[1,1]", "2:d@1[1,2]", "1:x@1[0,0]");
+        }
+    }
+
+    /** Emits each record with its input, channel, and the steps of both channels of its input. */
+    private static class ChannelProgressOperator extends AbstractStreamOperator<String>
+            implements TwoInputStreamOperator<String, String, String>, InputChannelProgressAware {
+
+        private transient InputChannelProgress[] progress;
+
+        @Override
+        public void setInputChannelProgress(int inputId, InputChannelProgress inputProgress) {
+            if (progress == null) {
+                progress = new InputChannelProgress[2];
+            }
+            progress[inputId - 1] = inputProgress;
+        }
+
+        @Override
+        public void processElement1(StreamRecord<String> element) {
+            emit(1, element.getValue());
+        }
+
+        @Override
+        public void processElement2(StreamRecord<String> element) {
+            emit(2, element.getValue());
+        }
+
+        private void emit(int inputId, String value) {
+            InputChannelProgress p = progress[inputId - 1];
+            output.collect(
+                    new StreamRecord<>(
+                            String.format(
+                                    "%d:%s@%d[%d,%d]",
+                                    inputId,
+                                    value,
+                                    p.getCurrentChannel(),
+                                    p.getSteps(0),
+                                    p.getSteps(1))));
+        }
     }
 
     /** The CanEmitBatchOfRecords should always be false for {@link TwoInputStreamTask}. */
