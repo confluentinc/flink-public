@@ -33,6 +33,7 @@ import org.apache.flink.runtime.jobgraph.tasks.TaskInvokable;
 import org.apache.flink.runtime.memory.MemoryManager;
 import org.apache.flink.runtime.metrics.groups.TaskIOMetricGroup;
 import org.apache.flink.streaming.api.graph.StreamConfig;
+import org.apache.flink.streaming.api.operators.InputChannelProgressAware;
 import org.apache.flink.streaming.api.operators.InputSelectable;
 import org.apache.flink.streaming.api.operators.TwoInputStreamOperator;
 import org.apache.flink.streaming.api.operators.sort.MultiInputSortingDataInput;
@@ -89,13 +90,16 @@ public class StreamTwoInputProcessorFactory {
         boolean checkpointingDuringRecoveryEnabled =
                 CheckpointingOptions.isCheckpointingDuringRecoveryEnabled(jobConfig);
 
+        StatusWatermarkValve valve1 = new StatusWatermarkValve(checkpointedInputGates[0]);
+        StatusWatermarkValve valve2 = new StatusWatermarkValve(checkpointedInputGates[1]);
+
         TypeSerializer<IN1> typeSerializer1 = streamConfig.getTypeSerializerIn(0, userClassloader);
         StreamTaskInput<IN1> input1 =
                 StreamTaskNetworkInputFactory.create(
                         checkpointedInputGates[0],
                         typeSerializer1,
                         ioManager,
-                        new StatusWatermarkValve(checkpointedInputGates[0]),
+                        valve1,
                         0,
                         inflightDataRescalingDescriptor,
                         gatePartitioners,
@@ -109,7 +113,7 @@ public class StreamTwoInputProcessorFactory {
                         checkpointedInputGates[1],
                         typeSerializer2,
                         ioManager,
-                        new StatusWatermarkValve(checkpointedInputGates[1]),
+                        valve2,
                         1,
                         inflightDataRescalingDescriptor,
                         gatePartitioners,
@@ -184,6 +188,10 @@ public class StreamTwoInputProcessorFactory {
             } else {
                 input2 = toTypedInput(passThroughInputs[passThroughInputs.length - 1]);
             }
+        } else if (streamOperator instanceof InputChannelProgressAware) {
+            InputChannelProgressAware progressAware = (InputChannelProgressAware) streamOperator;
+            progressAware.setInputChannelProgress(1, valve1.getChannelProgress());
+            progressAware.setInputChannelProgress(2, valve2.getChannelProgress());
         }
 
         @Nullable

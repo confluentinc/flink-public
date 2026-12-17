@@ -120,6 +120,16 @@ public abstract class AbstractStreamTaskNetworkInput<
         }
 
         this.statusWatermarkValve = checkNotNull(statusWatermarkValve);
+        // A channel's state-consumed future completes on the task thread once its recovered
+        // buffers have been read; channels without recovered state complete it immediately.
+        statusWatermarkValve
+                .getChannelProgress()
+                .setChannelRecoveredCheck(
+                        channel ->
+                                checkpointedInputGate
+                                        .getChannel(channel)
+                                        .getStateConsumedFuture()
+                                        .isDone());
         this.inputIndex = inputIndex;
         this.recordDeserializers = checkNotNull(recordDeserializers);
         this.canEmitBatchOfRecords = checkNotNull(canEmitBatchOfRecords);
@@ -274,6 +284,9 @@ public abstract class AbstractStreamTaskNetworkInput<
             // release the record deserializer immediately,
             // which is very valuable in case of bounded stream
             releaseDeserializer(bufferOrEvent.getChannelInfo());
+            statusWatermarkValve
+                    .getChannelProgress()
+                    .step(flattenedChannelIndices.get(bufferOrEvent.getChannelInfo()));
             if (checkpointedInputGate.isFinished()) {
                 return DataInputStatus.END_OF_INPUT;
             }
@@ -295,6 +308,9 @@ public abstract class AbstractStreamTaskNetworkInput<
     protected void processBuffer(BufferOrEvent bufferOrEvent) throws IOException {
         lastChannel = bufferOrEvent.getChannelInfo();
         checkState(lastChannel != null);
+        statusWatermarkValve
+                .getChannelProgress()
+                .setCurrentChannel(flattenedChannelIndices.get(lastChannel));
         currentRecordDeserializer = getActiveSerializer(bufferOrEvent.getChannelInfo());
         checkState(
                 currentRecordDeserializer != null,
