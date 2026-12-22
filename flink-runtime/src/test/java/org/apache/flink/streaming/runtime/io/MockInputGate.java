@@ -27,6 +27,11 @@ import org.apache.flink.runtime.io.network.partition.consumer.BufferOrEvent;
 import org.apache.flink.runtime.io.network.partition.consumer.IndexedInputGate;
 import org.apache.flink.runtime.io.network.partition.consumer.InputChannel;
 import org.apache.flink.runtime.io.network.partition.consumer.InputGate;
+import org.apache.flink.runtime.io.network.partition.consumer.SingleInputGate;
+import org.apache.flink.runtime.io.network.partition.consumer.SingleInputGateBuilder;
+import org.apache.flink.runtime.io.network.partition.consumer.TestInputChannel;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.io.UnsupportedEncodingException;
@@ -56,6 +61,9 @@ public class MockInputGate extends IndexedInputGate {
     private ArrayList<Integer> lastUnblockedChannels = new ArrayList<>();
 
     private Set<Integer> blockedChannels = new HashSet<>();
+
+    /** Created on first access; the channels have no recovered state. */
+    @Nullable private InputChannel[] channels;
 
     public MockInputGate(int numberOfChannels, List<BufferOrEvent> bufferOrEvents) {
         this(numberOfChannels, bufferOrEvents, true);
@@ -97,7 +105,14 @@ public class MockInputGate extends IndexedInputGate {
 
     @Override
     public InputChannel getChannel(int channelIndex) {
-        throw new UnsupportedOperationException();
+        if (channels == null) {
+            SingleInputGate gate = new SingleInputGateBuilder().build();
+            channels = new InputChannel[numberOfChannels];
+            for (int i = 0; i < numberOfChannels; i++) {
+                channels[i] = new TestInputChannel(gate, i);
+            }
+        }
+        return channels[channelIndex];
     }
 
     @Override

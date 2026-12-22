@@ -88,7 +88,10 @@ public class StatusWatermarkValve {
     /** Whether there are multiple subpartitions transmitted through the same input channel. */
     private final boolean isInputChannelShared;
 
-    /** Per-channel progress, stepped on every channel watermark increase and status change. */
+    /**
+     * Per-channel progress of the input, updated by the network input. Held here because the valve
+     * outlives the network input that is replaced at the end of recovery.
+     */
     private final InputChannelProgressTracker channelProgress;
 
     /**
@@ -193,7 +196,6 @@ public class StatusWatermarkValve {
             // subpartition, ignore it also.
             if (watermarkMillis > subpartitionStatus.watermark) {
                 subpartitionStatus.watermark = watermarkMillis;
-                channelProgress.step(channelIndex);
 
                 if (subpartitionStatus.isWatermarkAligned) {
                     adjustAlignedSubpartitionStatuses(subpartitionStatus);
@@ -237,7 +239,6 @@ public class StatusWatermarkValve {
         if (watermarkStatus.isIdle() && subpartitionStatus.watermarkStatus.isActive()) {
             // handle active -> idle toggle for the subpartition
             subpartitionStatus.watermarkStatus = WatermarkStatus.IDLE;
-            channelProgress.step(channelIndex);
 
             // the subpartition is now idle, therefore not aligned
             markWatermarkUnaligned(subpartitionStatus);
@@ -264,7 +265,6 @@ public class StatusWatermarkValve {
         } else if (watermarkStatus.isActive() && subpartitionStatus.watermarkStatus.isIdle()) {
             // handle idle -> active toggle for the subpartition
             subpartitionStatus.watermarkStatus = WatermarkStatus.ACTIVE;
-            channelProgress.step(channelIndex);
 
             // if the last watermark of the subpartition, before it was marked idle, is still
             // larger than the overall last output watermark of the valve, then we can set the

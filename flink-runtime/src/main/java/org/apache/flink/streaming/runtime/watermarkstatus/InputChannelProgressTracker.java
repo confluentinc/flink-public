@@ -30,9 +30,15 @@ import static org.apache.flink.util.Preconditions.checkElementIndex;
 /**
  * Tracks the {@link InputChannelProgress} of one network input.
  *
- * <p>It is owned by the input's {@link StatusWatermarkValve}, which counts the steps, so it
- * survives the replacement of the input object at the end of recovery. The network input sets the
- * current channel per buffer and provides the recovery status of its channels.
+ * <p>The network input sets the current channel per buffer, counts the steps and provides the
+ * recovery status of its channels.
+ *
+ * <p>The tracker is owned by the input's {@link StatusWatermarkValve} rather than by the network
+ * input. When a task restores an unaligned checkpoint with rescaling, it first reads recovered
+ * buffers through a {@code RescalingStreamTaskNetworkInput} and then replaces it with a regular
+ * network input that reuses the same valve. Owning the tracker by the valve keeps the step counts
+ * and the operator's reference valid across this replacement. A new task attempt (failover,
+ * restart) creates a new valve and tracker.
  */
 @Internal
 public final class InputChannelProgressTracker implements InputChannelProgress {
@@ -43,12 +49,22 @@ public final class InputChannelProgressTracker implements InputChannelProgress {
     private boolean currentRecordRecovered;
 
     /** Whether a channel has consumed its recovered state. Null means nothing to recover. */
-    @Nullable private IntPredicate channelRecovered;
+    @Nullable private IntPredicate channelRecoveredCheck;
 
+    /**
+     * Channels known to have consumed their recovered state. A channel never goes back to
+     * recovering, so the check is not evaluated again for these channels.
+     */
+    private final boolean[] channelRecovered;
+
+    private int numUnrecoveredChannels;
     private boolean recoveryFinished;
 
     public InputChannelProgressTracker(int numberOfChannels) {
         this.steps = new long[numberOfChannels];
+        this.channelRecovered = new boolean[numberOfChannels];
+        this.numUnrecoveredChannels = numberOfChannels;
+        this.recoveryFinished = numberOfChannels == 0;
     }
 
     @Override
@@ -73,27 +89,31 @@ public final class InputChannelProgressTracker implements InputChannelProgress {
 
     @Override
     public boolean isRecoveryFinished() {
-        if (!recoveryFinished) {
-            recoveryFinished = allChannelsRecovered();
+        for (int i = 0; !recoveryFinished && i < steps.length; i++) {
+            if (!isChannelRecovered(i)) {
+                return false;
+            }
         }
         return recoveryFinished;
     }
 
-    private boolean allChannelsRecovered() {
-        if (channelRecovered == null) {
-            return true;
-        }
-        for (int i = 0; i < steps.length; i++) {
-            if (!channelRecovered.test(i)) {
+    private boolean isChannelRecovered(int channel) {
+        if (!channelRecovered[channel]) {
+            if (channelRecoveredCheck != null && !channelRecoveredCheck.test(channel)) {
                 return false;
             }
+            channelRecovered[channel] = true;
+            recoveryFinished = --numUnrecoveredChannels == 0;
         }
         return true;
     }
 
-    /** Sets how to check whether a channel has consumed its recovered state. */
-    public void setChannelRecoveredCheck(IntPredicate channelRecovered) {
-        this.channelRecovered = channelRecovered;
+    /**
+     * Sets how to check whether a channel has consumed its recovered state. Must be set before the
+     * recovery status is queried for the first time.
+     */
+    public void setChannelRecoveredCheck(IntPredicate channelRecoveredCheck) {
+        this.channelRecoveredCheck = channelRecoveredCheck;
     }
 
     /** Sets the channel of the buffer from which the next records are read. */
@@ -102,8 +122,7 @@ public final class InputChannelProgressTracker implements InputChannelProgress {
         currentChannel = channel;
         // Recovered data of a channel is delivered before its live data, so a buffer is recovered
         // iff its channel has not consumed its recovered state yet.
-        currentRecordRecovered =
-                !recoveryFinished && channelRecovered != null && !channelRecovered.test(channel);
+        currentRecordRecovered = !recoveryFinished && !isChannelRecovered(channel);
     }
 
     /** Records a step of the given channel. */

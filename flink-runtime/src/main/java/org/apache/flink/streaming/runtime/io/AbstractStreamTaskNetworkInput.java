@@ -223,17 +223,18 @@ public abstract class AbstractStreamTaskNetworkInput<
             output.emitRecord(streamElement.asRecord());
             return false;
         } else if (streamElement.isWatermark()) {
-            statusWatermarkValve.inputWatermark(
-                    streamElement.asWatermark(), flattenedChannelIndices.get(lastChannel), output);
+            int channel = flattenedChannelIndices.get(lastChannel);
+            statusWatermarkValve.getChannelProgress().step(channel);
+            statusWatermarkValve.inputWatermark(streamElement.asWatermark(), channel, output);
             return false;
         } else if (streamElement.isLatencyMarker()) {
             output.emitLatencyMarker(streamElement.asLatencyMarker());
             return false;
         } else if (streamElement.isWatermarkStatus()) {
+            int channel = flattenedChannelIndices.get(lastChannel);
+            statusWatermarkValve.getChannelProgress().step(channel);
             statusWatermarkValve.inputWatermarkStatus(
-                    streamElement.asWatermarkStatus(),
-                    flattenedChannelIndices.get(lastChannel),
-                    output);
+                    streamElement.asWatermarkStatus(), channel, output);
             return false;
         } else if (streamElement.isRecordAttributes()) {
             recordAttributesCombiner.inputRecordAttributes(

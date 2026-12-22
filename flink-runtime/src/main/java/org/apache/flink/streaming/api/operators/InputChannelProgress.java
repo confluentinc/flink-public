@@ -23,14 +23,15 @@ import org.apache.flink.annotation.Internal;
 /**
  * Per-channel progress of a network input, as seen by the operator that consumes it.
  *
- * <p>Records, watermarks and watermark statuses of a channel are delivered in order. A channel
- * <i>steps</i> when its watermark increases, its watermark status changes, or it reaches the end of
- * its partition. A step of a channel that is observed after a record of that channel therefore
- * implies that every element the producer emitted before the step, including records emitted
- * together with that record, has been delivered.
+ * <p>Records, watermarks, watermark statuses and the end of partition of a channel are delivered in
+ * the order the producer emitted them. A channel <i>steps</i> on every watermark and every
+ * watermark status it delivers, regardless of whether the watermark advances or the status changes,
+ * and when it reaches the end of its partition. A step of a channel that is observed after a record
+ * of that channel therefore implies that every element the producer emitted before the step,
+ * including records emitted together with that record, has been delivered.
  *
- * <p>Step counters live in memory only and restart at 0 when the task is restored. Channel indices
- * are only meaningful within a single run of the task.
+ * <p>Step counters live in memory only and start at 0 in every run of the task (restore, failover,
+ * restart). Channel indices are only meaningful within a single run of the task.
  *
  * <p>All methods must be called from the task thread.
  */
@@ -49,7 +50,10 @@ public interface InputChannelProgress {
      */
     boolean isCurrentRecordRecovered();
 
-    /** Returns the number of steps the given channel has taken in this run. */
+    /**
+     * Returns the number of steps the given channel has taken in this run of the task. The absolute
+     * value has no meaning; only an increase between two calls does.
+     */
     long getSteps(int channel);
 
     /** Returns whether every channel has consumed its recovered channel state. */

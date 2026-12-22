@@ -789,10 +789,12 @@ class TwoInputStreamTaskTest {
             testHarness.processElement(new StreamRecord<>("a"), 1, 0);
             testHarness.processElement(new Watermark(5), 1, 0);
             testHarness.processElement(new StreamRecord<>("b"), 1, 1);
-            // a watermark that does not increase the channel's watermark is no step
+            // every watermark and status is a step, also if it changes nothing in the valve
             testHarness.processElement(new Watermark(5), 1, 0);
             testHarness.processElement(WatermarkStatus.IDLE, 1, 1);
             testHarness.processElement(new StreamRecord<>("c"), 1, 0);
+            testHarness.processElement(new Watermark(7), 1, 1);
+            testHarness.processElement(WatermarkStatus.ACTIVE, 1, 1);
             testHarness.processElement(WatermarkStatus.ACTIVE, 1, 1);
             testHarness.processElement(new StreamRecord<>("d"), 1, 1);
             // the inputs are tracked separately
@@ -803,7 +805,7 @@ class TwoInputStreamTaskTest {
                     .filteredOn(e -> e instanceof StreamRecord)
                     .map(e -> (Object) ((StreamRecord<?>) e).getValue())
                     .containsExactly(
-                            "2:a@0[0,0]", "2:b@1[1,0]", "2:c@0[1,1]", "2:d@1[1,2]", "1:x@1[0,0]");
+                            "2:a@0[0,0]", "2:b@1[1,0]", "2:c@0[2,1]", "2:d@1[2,4]", "1:x@1[0,0]");
         }
     }
 

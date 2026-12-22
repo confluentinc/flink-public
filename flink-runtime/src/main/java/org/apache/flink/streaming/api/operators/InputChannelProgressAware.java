@@ -24,8 +24,9 @@ import org.apache.flink.annotation.Internal;
  * Implemented by operators that need the per-channel progress of their network inputs.
  *
  * <p>The runtime calls {@link #setInputChannelProgress} once per network input, before the operator
- * is opened. Inputs that are not read from the network (e.g. chained sources) and sorted inputs get
- * no progress.
+ * is opened. Inputs that are not read from the network (e.g. chained sources) get no progress, and
+ * neither do the inputs of an operator with sorted inputs (batch execution), because sorting
+ * reorders the records of a channel. Operators must therefore also work without progress.
  *
  * <p>Currently only supported for two-input operators.
  */

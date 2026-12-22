@@ -188,7 +188,12 @@ public class StreamTwoInputProcessorFactory {
             } else {
                 input2 = toTypedInput(passThroughInputs[passThroughInputs.length - 1]);
             }
-        } else if (streamOperator instanceof InputChannelProgressAware) {
+        }
+
+        // Sorting reorders the records of a channel, which breaks the order progress relies on.
+        if (!input1IsSorted
+                && !input2IsSorted
+                && streamOperator instanceof InputChannelProgressAware) {
             InputChannelProgressAware progressAware = (InputChannelProgressAware) streamOperator;
             progressAware.setInputChannelProgress(1, valve1.getChannelProgress());
             progressAware.setInputChannelProgress(2, valve2.getChannelProgress());

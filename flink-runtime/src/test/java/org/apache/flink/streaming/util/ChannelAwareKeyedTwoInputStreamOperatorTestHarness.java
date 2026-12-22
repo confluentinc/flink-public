@@ -31,20 +31,27 @@ import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.runtime.watermarkstatus.StatusWatermarkValve;
 import org.apache.flink.streaming.runtime.watermarkstatus.WatermarkStatus;
 
+import static org.apache.flink.util.Preconditions.checkState;
+
 /**
  * A {@link KeyedTwoInputStreamOperatorTestHarness} that emulates the input channels of both inputs.
  *
  * <p>Each input has a real {@link StatusWatermarkValve}: per-channel watermarks and statuses are
  * fed into it, and the combined watermarks and statuses it emits are forwarded to the operator.
  * Operators that implement {@link InputChannelProgressAware} get the valves' channel progress, the
- * same way as in a task. Channels can be marked as recovering to emulate the consumption of
- * recovered channel state.
+ * same way as in a task. Every per-channel watermark, watermark status and end of partition is a
+ * step of its channel, as in the network input. Channels can be marked as recovering before the
+ * operator is opened to emulate the consumption of recovered channel state.
+ *
+ * <p>Only watermarks and watermark statuses pass through the valves. Other elements, such as
+ * latency markers and record attributes, can be fed through the methods of the base harness.
  */
 public class ChannelAwareKeyedTwoInputStreamOperatorTestHarness<K, IN1, IN2, OUT>
         extends KeyedTwoInputStreamOperatorTestHarness<K, IN1, IN2, OUT> {
 
     private final StatusWatermarkValve[] valves = new StatusWatermarkValve[2];
     private final boolean[][] recovering = new boolean[2][];
+    private boolean opened;
 
     public ChannelAwareKeyedTwoInputStreamOperatorTestHarness(
             TwoInputStreamOperator<IN1, IN2, OUT> operator,
@@ -90,6 +97,12 @@ public class ChannelAwareKeyedTwoInputStreamOperatorTestHarness<K, IN1, IN2, OUT
         }
     }
 
+    @Override
+    public void open() throws Exception {
+        super.open();
+        opened = true;
+    }
+
     // ------------------------------------------------------------------------ records
 
     public void processElement1(StreamRecord<IN1> element, int channel) throws Exception {
@@ -105,18 +118,22 @@ public class ChannelAwareKeyedTwoInputStreamOperatorTestHarness<K, IN1, IN2, OUT
     // ------------------------------------------------------------------------ watermarks
 
     public void processWatermark1(long watermark, int channel) throws Exception {
+        valves[0].getChannelProgress().step(channel);
         valves[0].inputWatermark(new Watermark(watermark), channel, new ValveOutput(0));
     }
 
     public void processWatermark2(long watermark, int channel) throws Exception {
+        valves[1].getChannelProgress().step(channel);
         valves[1].inputWatermark(new Watermark(watermark), channel, new ValveOutput(1));
     }
 
     public void processWatermarkStatus1(WatermarkStatus status, int channel) throws Exception {
+        valves[0].getChannelProgress().step(channel);
         valves[0].inputWatermarkStatus(status, channel, new ValveOutput(0));
     }
 
     public void processWatermarkStatus2(WatermarkStatus status, int channel) throws Exception {
+        valves[1].getChannelProgress().step(channel);
         valves[1].inputWatermarkStatus(status, channel, new ValveOutput(1));
     }
 
@@ -128,10 +145,12 @@ public class ChannelAwareKeyedTwoInputStreamOperatorTestHarness<K, IN1, IN2, OUT
     // ------------------------------------------------------------------------ recovery
 
     /**
-     * Marks channels of the given input (1 or 2) as recovering. Their records count as recovered
-     * channel state until {@link #finishRecovery} is called for them.
+     * Marks channels of the given input (1 or 2) as having recovered channel state. Their records
+     * count as recovered until {@link #finishRecovery} is called for them. Must be called before
+     * {@link #open()}, because a task recovers channel state only at the start of a run.
      */
-    public void startRecovery(int inputId, int... channels) {
+    public void setRecoveringChannels(int inputId, int... channels) {
+        checkState(!opened, "Recovering channels must be set before the operator is opened.");
         for (int channel : channels) {
             recovering[inputId - 1][channel] = true;
         }
@@ -142,6 +161,7 @@ public class ChannelAwareKeyedTwoInputStreamOperatorTestHarness<K, IN1, IN2, OUT
         recovering[inputId - 1][channel] = false;
     }
 
+    /** Forwards the valve's output; a valve emits only watermarks and watermark statuses. */
     private class ValveOutput implements DataOutput<Object> {
 
         private final int input;
