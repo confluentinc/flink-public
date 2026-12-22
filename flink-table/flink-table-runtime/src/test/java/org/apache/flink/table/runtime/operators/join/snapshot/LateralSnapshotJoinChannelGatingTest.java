@@ -211,6 +211,33 @@ class LateralSnapshotJoinChannelGatingTest {
         }
     }
 
+    /** Watermarks and statuses that do not change the channel's event time are steps too. */
+    @Test
+    void changeIsVisibleOnAnyWatermarkOrStatusOfItsChannel() throws Exception {
+        LateralSnapshotJoinOperator op = newOperator(true);
+        try (ChannelAwareKeyedTwoInputStreamOperatorTestHarness<RowData, RowData, RowData, RowData>
+                h = newHarness(op, 2)) {
+            h.open();
+            flipToJoin(h, 2);
+
+            h.processElement2(insertRecord("k1", "v1", 5L), 1);
+            h.processWatermark2(10, 1);
+            assertThat(probe(h, "k1")).containsExactly("v1");
+
+            h.processWatermarkStatus2(WatermarkStatus.IDLE, 1);
+            h.processElement2(updateBeforeRecord("k1", "v1", 5L), 1);
+            h.processElement2(updateAfterRecord("k1", "v2", 6L), 1);
+            h.processWatermark2(20, 1);
+            assertThat(probe(h, "k1")).containsExactly("v2");
+
+            h.processElement2(updateBeforeRecord("k1", "v2", 6L), 1);
+            h.processElement2(updateAfterRecord("k1", "v3", 7L), 1);
+            assertThat(probe(h, "k1")).containsExactly("v2");
+            h.processWatermarkStatus2(WatermarkStatus.IDLE, 1);
+            assertThat(probe(h, "k1")).containsExactly("v3");
+        }
+    }
+
     // ------------------------------------------------------------------ restore
 
     /**
@@ -240,7 +267,7 @@ class LateralSnapshotJoinChannelGatingTest {
         try (ChannelAwareKeyedTwoInputStreamOperatorTestHarness<RowData, RowData, RowData, RowData>
                 h = newHarness(op, 2)) {
             h.setStateBackend(backend);
-            h.startRecovery(2, 0);
+            h.setRecoveringChannels(2, 0);
             h.initializeState(state);
             h.open();
             assertThat(op.getPhase()).isEqualTo(LateralSnapshotJoinOperator.Phase.JOIN);
@@ -278,7 +305,7 @@ class LateralSnapshotJoinChannelGatingTest {
         op = newOperator(true);
         try (ChannelAwareKeyedTwoInputStreamOperatorTestHarness<RowData, RowData, RowData, RowData>
                 h = newHarness(op, 1)) {
-            h.startRecovery(2, 0);
+            h.setRecoveringChannels(2, 0);
             h.initializeState(state);
             h.open();
             assertThat(op.isChannelGating()).isTrue();
